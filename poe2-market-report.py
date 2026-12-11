@@ -32,6 +32,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import poe_ninja  # noqa: E402
+import market_db  # noqa: E402
 
 CACHE_DIRNAME = "cache"
 OUT_DIRNAME = "reports"
@@ -122,77 +123,75 @@ def fetch_items(game, token=None):
     return out
 
 
-# ------------------------------ 按日缓存 ------------------------------
+# ------------------------------ SQLite 快照读写（按赛季严格隔离） ------------------------------
 
-def cache_file(cache_dir, game, day):
-    return Path(cache_dir) / game / f"market-{day}.json"
-
-
-def load_day(game, token, cache_dir, refresh=False):
-    """取当天数据：优先当天缓存，未命中才在线拉取并落盘；失败回退最近缓存。"""
-    today = datetime.now().strftime("%Y-%m-%d")
-    p = cache_file(cache_dir, game, today)
-    if p.exists() and not refresh:
-        try:
-            d = json.loads(p.read_text(encoding="utf-8"))
-            items_c, vols_c = d.get("items") or {}, d.get("volumes") or {}
-            # 挂单量时效性强（接口偶有缺行），命中缓存也重新拉一次；失败再用缓存的
+def load_day(conn, game, league_key, token, refresh=False, allow_stale_league=False):
+    """取当天数据：优先同赛季当天 SQLite 快照，未命中才在线拉取并入库；失败仅回退同赛季历史。"""
+    today = market_db.now_shanghai().strftime("%Y-%m-%d")
+    if not refresh:
+        snap = market_db.get_snapshot(conn, league_key=league_key, snap_date=today)
+        if snap is not None:
+            items_c = snap["items"]
+            vols_c = snap["volumes"]
+            anchors_c = snap["anchors"]
             try:
                 vols_new = T.fetch_cn_volumes(game, token)
                 if vols_new:
                     vols_c = vols_new
-                    d["volumes"] = vols_new
-                    p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+                    market_db.update_snapshot_volumes(
+                        conn,
+                        league_key=league_key,
+                        snap_date=today,
+                        anchors=anchors_c,
+                        volumes=vols_new,
+                    )
             except Exception as e2:  # noqa: BLE001
-                print(f"[WARN] 挂单量刷新失败（{e2}），沿用缓存")
-            print(f"[cache] 命中当天缓存 {p.name}（挂单量已刷新）")
-            return items_c, vols_c, {"day": today, "cached": True}
-        except Exception as e:  # noqa: BLE001
-            print(f"[WARN] 当天缓存损坏（{e}），重新拉取")
+                print(f"[WARN] 挂单量刷新失败（{e2}），沿用库内快照")
+            print(f"[db] 命中当天快照 {league_key}/{today}（挂单量已刷新）")
+            return items_c, vols_c, {"day": today, "cached": True, "anchors": anchors_c}
+
     items = volumes = None
     try:
         items = fetch_items(game, token)
         volumes = T.fetch_cn_volumes(game, token)
     except Exception as e:  # noqa: BLE001
-        print(f"[WARN] 在线取数失败（{e}），尝试回退历史缓存")
+        print(f"[WARN] 在线取数失败（{e}），尝试回退同赛季 {league_key} 历史快照")
+
     if items:
         anchors = T.compute_anchors(game, items, T.PRICE_FIELDS)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"generated_at": datetime.now().isoformat(timespec="seconds"),
-                                 "game": game, "anchors": anchors,
-                                 "items": items, "volumes": volumes or {}},
-                                ensure_ascii=False), encoding="utf-8")
-        print(f"[cache] 已写入 {p}")
-        return items, volumes or {}, {"day": today, "cached": False}
-    for f in sorted((Path(cache_dir) / game).glob("market-*.json"), reverse=True):
-        try:
-            d = json.loads(f.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            continue
-        day = f.stem.replace("market-", "")
-        if day == today:
-            continue
-        print(f"[回退] 使用历史缓存 {f.name}")
-        return d.get("items") or {}, d.get("volumes") or {}, {"day": day, "cached": True, "stale": True}
-    raise RuntimeError("无可用数据（在线失败且无缓存）")
+        now_iso = market_db.now_shanghai().isoformat(timespec="seconds")
+        market_db.upsert_snapshot(
+            conn,
+            league_key=league_key,
+            game=game,
+            snap_date=today,
+            generated_at=now_iso,
+            anchors=anchors,
+            items=items,
+            volumes=volumes or {},
+            is_validated=1 if token else 0,
+            allow_stale_league=allow_stale_league,
+        )
+        print(f"[db] 已入库 {league_key}/{today}（{len(items)} 项，{len(volumes or {})} 挂单）")
+        return items, volumes or {}, {"day": today, "cached": False, "anchors": anchors}
+
+    fb = market_db.get_latest_snapshot_before(conn, league_key=league_key, before_date=today)
+    if fb is not None:
+        fb_day = fb["snapshot"]["snap_date"]
+        print(f"[回退] 使用同赛季 {league_key} 历史快照 {fb_day}")
+        return (
+            fb["items"],
+            fb["volumes"],
+            {"day": fb_day, "cached": True, "stale": True, "anchors": fb["anchors"]},
+        )
+    raise RuntimeError(f"无可用数据（赛季 {league_key} 在线失败且本赛季无历史快照）")
 
 
-def load_history(game, cache_dir, days, today):
-    """读最近 N 天缓存（不含 today），返回 {day: 缓存dict}，按日期升序。"""
-    base = Path(cache_dir) / game
-    if not base.exists():
-        return {}
-    out = {}
-    for f in sorted(base.glob("market-*.json")):
-        day = f.stem.replace("market-", "")
-        if day == today:
-            continue
-        try:
-            out[day] = json.loads(f.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            continue
-    keys = sorted(out)[-days:] if days else sorted(out)
-    return {k: out[k] for k in keys}
+def load_history(conn, league_key, days, today):
+    """读同赛季最近 N 天快照（不含 today），返回 {day: 快照dict}，按日期升序。"""
+    return market_db.load_history_snapshots(
+        conn, league_key=league_key, before_date=today, days=days
+    )
 
 
 def hist_price(game, rec, key, anchors_fallback):
@@ -308,15 +307,37 @@ def section(icon, title, who, ask, body):
 # ============================== 主流程 ==============================
 
 def build(args):
+    db_path = market_db.resolve_db_path(getattr(args, "db", None))
+    conn = market_db.connect(db_path)
+    try:
+        market_db.init_db(conn)
+        league_row = market_db.resolve_league(
+            conn, game=args.game, league=getattr(args, "league", None)
+        )
+        return _build_with_conn(args, conn, league_row, db_path)
+    finally:
+        conn.close()
+
+
+def _build_with_conn(args, conn, league_row, db_path):
     game = args.game
-    cache_dir = Path(args.cache_dir) if args.cache_dir else HERE / CACHE_DIRNAME
-    token = args.token or os.environ.get("POECURRENCY_TOKEN") or T.load_api_token()
-    items, volumes, meta = load_day(game, token, cache_dir, refresh=args.refresh)
-    hist = load_history(game, cache_dir, args.days, meta.get("day"))
+    league_key = league_row["league_key"]
+    league_name = league_row["display_name"]
+    token = args.token or T.load_api_token()
+    items, volumes, meta = load_day(
+        conn,
+        game,
+        league_key,
+        token,
+        refresh=args.refresh,
+        allow_stale_league=getattr(args, "allow_stale_league", False),
+    )
+    hist = load_history(conn, league_key, args.days, meta.get("day"))
     hist_days = sorted(hist)
     hlabel = f"{len(hist_days)}日" if hist_days else None
+    season_days = market_db.count_league_days(conn, league_key=league_key, up_to_date=meta.get("day"))
 
-    anchors = T.compute_anchors(game, items, T.PRICE_FIELDS)
+    anchors = meta.get("anchors") or T.compute_anchors(game, items, T.PRICE_FIELDS)
     cpd = anchors["divine_in_chaos"]
     cpe = 1.0 / anchors["base_in_chaos"]
     fnum = make_fmt(cpd, cpe)
@@ -437,14 +458,17 @@ def build(args):
             print(f"[WARN] 国际服对比跳过：{e}")
 
     # ============ 组装 ============
-    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    now = market_db.now_shanghai().strftime("%Y-%m-%d %H:%M")
     stamp = next((it.get("latest_datetime") for it in items.values() if it.get("latest_datetime")), "-")
     src_note = f"行情时间 {esc(str(stamp))}"
     if meta.get("cached"):
-        src_note += "（本地缓存）"
+        src_note += "（SQLite 缓存）"
     if meta.get("stale"):
-        src_note += " ⚠️ 在线失败，已回退缓存"
-    net_note = (f"长线列为 {hlabel}" if hlabel else "长线列待积累（本地缓存仅今天，需每日运行）")
+        src_note += f" ⚠️ 在线失败，已回退同赛季 {esc(league_key)} 历史"
+    net_note = (f"长线列为 {hlabel}" if hlabel else "长线列待积累（本赛季仅首日数据，需每日运行）")
+    intl_note = esc(league or "国际服")
+    if league == "Standard":
+        intl_note += " · 国际服当前为 Standard，仅供参考"
 
     def item_table(rs, n=12):
         heads = ["标的", "价", hlabel or "24h", "求购资金"]
@@ -455,7 +479,7 @@ def build(args):
     kpis = [
         kpi("1 神圣石", f"{cpd:,.2f} C", "计价基准"),
         kpi("1 崇高石", f"{anchors['base_in_chaos']:,.4f} C", "小额单位"),
-        kpi("本地缓存", f"{len(hist_days) + 1} 天", net_note),
+        kpi(f"{league_name} 数据", f"{season_days} 天", net_note),
     ]
 
     # 摘要（只说最值得注意的）
@@ -501,9 +525,9 @@ def build(args):
     doc = f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>POE2 国服市场日报 {now}</title><style>{CSS}</style></head><body>
-<h1>POE2 国服市场日报</h1>
-<div class="stamp">生成于 {now} ｜ {src_note} ｜ 数据源 poecurrency.top · poe.ninja（{esc(league or '国际服')}）</div>
+<title>POE2 国服市场日报 [{esc(league_name)} · {esc(league_key)}] {now}</title><style>{CSS}</style></head><body>
+<h1>POE2 国服市场日报 · {esc(league_name)}（{esc(league_key)}）</h1>
+<div class="stamp">赛季 {esc(league_name)}（<code>{esc(league_key)}</code>，本赛季累计 {season_days} 天） ｜ 生成于 {now} ｜ {src_note} ｜ 数据源 poecurrency.top · poe.ninja（{intl_note}）</div>
 
 <div class="kpis">{"".join(kpis)}</div>
 
@@ -531,34 +555,67 @@ def build(args):
 <footer>
 口径：<code>buy_avg</code> = 你要买入的价（游戏内「出售挂单」侧）；<code>sell_avg</code> = 你能卖到的价（「求购单」侧）；
 <code>sell*_vol</code> = 求购侧挂单的货币总量。变化列优先用多日（长线），无多日数据时退回 24h。<br>
-数据：<code>cache/{game}/market-YYYY-MM-DD.json</code> ｜ 产物：<code>reports/</code> ｜
+赛季：<code>{esc(league_name)} ({esc(league_key)})</code> ｜ 本赛季累计：<code>{season_days} 天</code> ｜
+数据：<code>{esc(str(db_path))}</code> ｜ 产物：<code>reports/{game}-{esc(league_key)}-market-YYYY-MM-DD.html</code> ｜
 生成：<code>python3 poe2-market-report.py</code>
 </footer></body></html>"""
     return doc
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="POE2 国服市场日报（v5）")
+    ap = argparse.ArgumentParser(description="POE2 国服市场日报（v5 · SQLite 赛季隔离版）")
     ap.add_argument("-o", "--output", default=None, help="指定输出 HTML 路径")
     ap.add_argument("--out-dir", default=None, help=f"输出目录（默认 {OUT_DIRNAME}/）")
-    ap.add_argument("--cache-dir", default=None, help=f"缓存目录（默认 {CACHE_DIRNAME}/）")
-    ap.add_argument("--refresh", action="store_true", help="忽略当天缓存，强制重新拉取")
+    ap.add_argument("--cache-dir", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--db", default=None, help="SQLite 数据库路径（默认 ~/.openclaw/workspace/data/poedb-market/market.sqlite3）")
+    ap.add_argument("--league", default=None, help="指定赛季 league_key（如 0.55 / 1.0，默认按北京时间自动匹配）")
+    ap.add_argument("--allow-stale-league", action="store_true", help="允许写入时间戳早于赛季开始时间的数据")
+    ap.add_argument("--refresh", action="store_true", help="忽略当天快照，强制重新拉取")
     ap.add_argument("--days", type=int, default=7, help="长线回看窗口天数（默认 7）")
     ap.add_argument("--game", default="poe2", choices=["poe2", "poe1"])
     ap.add_argument("--no-intl", action="store_true", help="跳过国服/国际服对比")
-    ap.add_argument("--token", default=None, help="poecurrency.top token（默认读 config / 环境变量）")
+    ap.add_argument("--cache-only", action="store_true",
+                    help="只拉取行情并写入 SQLite，不生成报表（给每日定时任务用）")
+    ap.add_argument("--token", default=None, help="poecurrency.top token（默认读环境变量 / config）")
     args = ap.parse_args(argv)
 
-    if args.output:
-        out = Path(args.output)
-        out.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        out_dir = Path(args.out_dir) if args.out_dir else HERE / OUT_DIRNAME
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out = out_dir / f"{args.game}-market-{datetime.now():%Y-%m-%d}.html"
-    out.write_text(build(args), encoding="utf-8")
-    print(f"[完成] {out}")
-    return 0
+    db_path = market_db.resolve_db_path(args.db)
+    conn = market_db.connect(db_path)
+    try:
+        market_db.init_db(conn)
+        league_row = market_db.resolve_league(conn, game=args.game, league=args.league)
+        league_key = league_row["league_key"]
+
+        # 只拉数据 + 写 SQLite（定时任务用，不出报表）
+        if args.cache_only:
+            tok = getattr(args, "token", None) or T.load_api_token()
+            items_, vols_, meta_ = load_day(
+                conn,
+                args.game,
+                league_key,
+                tok,
+                refresh=args.refresh,
+                allow_stale_league=args.allow_stale_league,
+            )
+            day = meta_.get("day")
+            print(f"[完成] 已入库 {len(items_)} 项（赛季={league_key}, 日期={day}）→ {db_path}")
+            return 0
+
+        if args.output:
+            out = Path(args.output)
+            out.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            out_dir = Path(args.out_dir) if args.out_dir else HERE / OUT_DIRNAME
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out = out_dir / f"{args.game}-{league_key}-market-{market_db.now_shanghai():%Y-%m-%d}.html"
+        out.write_text(_build_with_conn(args, conn, league_row, db_path), encoding="utf-8")
+        print(f"[完成] {out}")
+        return 0
+    except market_db.MarketDBError as e:
+        print(f"[ERROR] {e}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":

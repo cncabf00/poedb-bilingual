@@ -50,6 +50,7 @@ import argparse
 import importlib.util
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -221,10 +222,14 @@ AREA_END = ("Bottom Free-text Rules", "Filter Configuration")
 # ============================== 数据获取 ==============================
 
 def _load_config_module():
-    """尝试 import 同目录的 config 文件，返回模块对象；失败返回 None。"""
+    """按 同目录 -> ~/.openclaw/workspace/ 顺序尝试 import config 文件，返回模块对象；失败返回 None。"""
     script_dir = Path(__file__).resolve().parent
-    config_path = script_dir / CONFIG_FILE
-    if not config_path.exists():
+    candidates = [
+        script_dir / CONFIG_FILE,
+        Path.home() / ".openclaw" / "workspace" / CONFIG_FILE,
+    ]
+    config_path = next((p for p in candidates if p.exists()), None)
+    if config_path is None:
         return None
     try:
         spec = importlib.util.spec_from_file_location(
@@ -239,7 +244,10 @@ def _load_config_module():
 
 
 def load_api_token():
-    """从 config 文件读取 API_TOKEN。有效则返回 token，否则 None。"""
+    """按 POECURRENCY_TOKEN 环境变量 -> 同目录 config -> ~/.openclaw/workspace config 顺序读取。"""
+    env_tok = os.environ.get("POECURRENCY_TOKEN", "").strip()
+    if env_tok and not env_tok.lower().startswith("xxxxx"):
+        return env_tok
     mod = _load_config_module()
     if mod is None:
         return None
