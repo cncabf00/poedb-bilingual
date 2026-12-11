@@ -10,7 +10,8 @@ cache/
 
 # Python 运行产物
 __pycache__/
-*.pyc
+*.py[cod]
+.DS_Store
 
 # 本地 SQLite 数据库（严禁提交进 Git）
 *.sqlite*
